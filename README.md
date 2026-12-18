@@ -1,0 +1,38 @@
+## Ticker Bar 1.3
+
+A share watchlist that lives in the Mac menu bar: 30 boxes (5 across, 6 down), up to 3 starred
+prices shown right in the menu bar, and a percentage-change calculator.
+
+### Features
+
+- Type a ticker in an empty box and press Return. US codes as they are (`NVDA`), ASX codes end in
+  `.AX` (`BHP.AX`). `ASX:BHP`, `NASDAQ:NVDA` and `NYSE:IBM` also work.
+- Each box shows the price, the day's change, and a small chart of the day including pre-market
+  and after hours.
+- **Star** up to 3 boxes to show their prices in the menu bar.
+- US and ASX market status at the top (open, pre-market, after hours, closed).
+- Updates every 15 seconds while a market is trading, every 5 minutes when it's closed.
+- **% change calculator**: type From and To, or From and Change %, and the other fills in.
+  Click a price to use it as From.
+
+### Menu bar
+
+- **Click** the chart icon to show or hide the window. The red button hides it too.
+- **Right-click** for Show prices, Refresh now and Quit.
+
+### Prices
+
+Prices come from Yahoo Finance's unofficial feed, with Nasdaq as a backup for US shares. They can
+be delayed or stop working if those services change, so don't rely on them for trade entries.
+
+## Building
+
+Requires macOS 13 or later and the Xcode Command Line Tools (`xcode-select --install`).
+
+```bash
+bash build.sh
+open "Ticker Bar.app"
+```
+
+The script builds for the Mac it runs on. Settings you may want to change (grid size, how many
+starred prices, refresh times) are at the top of `TickerBar.swift`.
