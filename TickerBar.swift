@@ -749,7 +749,7 @@ enum TickerBarApp {
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
-        app.setActivationPolicy(.accessory)
+        app.setActivationPolicy(.regular)       // shows in the Dock (and the menu bar); click the Dock icon to bring up the prices
         withExtendedLifetime(delegate) { app.run() }
     }
 }

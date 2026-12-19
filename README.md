@@ -19,6 +19,7 @@ prices shown right in the menu bar, and a percentage-change calculator.
 
 - **Click** the chart icon to show or hide the window. The red button hides it too.
 - **Right-click** for Show prices, Refresh now and Quit.
+- Ticker Bar also has a **Dock icon**: click it to bring up the prices.
 
 ### Prices
 
@@ -46,7 +47,8 @@ bash build.sh
 open "Ticker Bar.app"
 ```
 
-The script builds for the Mac it runs on. Settings you may want to change (grid size, how many
+The script builds for the Mac it runs on. Put an `AppIcon.png` (square, ideally 1024 × 1024) or
+`AppIcon.icns` next to it for the app icon. Settings you may want to change (grid size, how many
 starred prices, refresh times) are at the top of `TickerBar.swift`.
 
 ## Licence

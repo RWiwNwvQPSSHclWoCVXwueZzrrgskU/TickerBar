@@ -2,3 +2,5 @@
 *.zip
 .build_tmp/
 .DS_Store
+AppIcon.png
+AppIcon.icns
