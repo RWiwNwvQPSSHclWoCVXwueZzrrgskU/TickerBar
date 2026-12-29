@@ -1,4 +1,4 @@
-// The pages behind the watchlist: one share in detail, holdings and news. Also skins and notifications.
+// The pages behind the watchlist: one share in detail, and holdings. Also skins and notifications.
 
 import AppKit
 import SwiftUI
@@ -26,7 +26,7 @@ final class Looks: ObservableObject {
 }
 
 final class Pages: ObservableObject {
-    enum Page: String, CaseIterable { case shares = "Shares", holdings = "Holdings", news = "News" }
+    enum Page: String, CaseIterable { case shares = "Shares", holdings = "Holdings" }
     @Published var page: Page = .shares
     @Published var open: Int?                // the box being looked at in detail
 
@@ -90,158 +90,6 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
         done([.banner, .list])
-    }
-}
-
-// MARK: - News
-
-@MainActor
-final class News: ObservableObject {
-    struct Shelf {
-        var stories: [Headline] = []
-        var fetched: Date?
-        var failed = false
-    }
-    enum Topic: String, CaseIterable { case us = "US market", asx = "ASX", mine = "My shares" }
-
-    @Published var topic: Topic = .us
-    @Published private(set) var shelves: [String: Shelf] = [:]
-    @Published private(set) var loading: Set<String> = []
-
-    private static let us = ["^GSPC", "^IXIC,^DJI", "SPY,QQQ,DIA"]
-    private static let asx = ["^AXJO", "^AORD", "BHP.AX,CBA.AX,CSL.AX"]
-
-    /// Headlines are kept for ten minutes. "Refresh" fetches them straight away.
-    func load(_ topic: Topic, symbols: [String], fresh: Bool = false) async {
-        switch topic {
-        case .us: await fill(topic.rawValue, News.us.map { ($0, false) }, stopAtFirst: true, fresh)
-        case .asx: await fill(topic.rawValue, News.asx.map { ($0, true) }, stopAtFirst: true, fresh)
-        case .mine:
-            let us = symbols.filter { !$0.hasSuffix(".AX") }, asx = symbols.filter { $0.hasSuffix(".AX") }
-            // A few codes at a time, so one busy company doesn't crowd out the rest.
-            let groups = [(us, false), (asx, true)].flatMap { list, home in
-                stride(from: 0, to: list.count, by: 5).map { (list[$0..<min($0 + 5, list.count)].joined(separator: ","), home) }
-            }
-            await fill(topic.rawValue, groups, stopAtFirst: false, fresh)
-        }
-    }
-
-    func load(share symbol: String) async {
-        await fill(symbol, [(symbol, symbol.hasSuffix(".AX"))], stopAtFirst: true, false)
-    }
-
-    private func fill(_ key: String, _ groups: [(String, Bool)], stopAtFirst: Bool, _ fresh: Bool) async {
-        if loading.contains(key) { return }
-        if !fresh, let shelf = shelves[key], !shelf.failed, let fetched = shelf.fetched,
-           Date().timeIntervalSince(fetched) < 600 { return }
-        loading.insert(key)
-        defer { loading.remove(key) }
-        var lists: [[Headline]] = []
-        var worked = groups.isEmpty
-        for (codes, home) in groups {
-            guard let found = try? await Prices.headlines(codes, australia: home) else { continue }
-            worked = true
-            if !found.isEmpty { lists.append(found) }
-            if stopAtFirst && !found.isEmpty { break }
-        }
-        if worked {
-            shelves[key] = Shelf(stories: Headline.merge(lists, most: 40), fetched: Date(), failed: false)
-        } else {
-            // Keep the older headlines on screen and say they couldn't be updated.
-            shelves[key, default: Shelf()].failed = true
-        }
-    }
-}
-
-struct StoryRow: View {
-    let story: Headline
-    let now: Date
-
-    var body: some View {
-        Button { NSWorkspace.shared.open(story.link) } label: {
-            HStack(alignment: .top, spacing: 12) {
-                Text(story.title).font(.system(size: 13)).multilineTextAlignment(.leading).lineLimit(2)
-                Spacer(minLength: 0)
-                Text(story.age(at: now)).font(.system(size: 11)).foregroundColor(.soft).fixedSize()
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.box))
-        .help("Open in your browser")
-    }
-}
-
-struct Stories: View {
-    let shelf: News.Shelf?
-    let loading: Bool
-    let empty: String
-    var inline = false                       // part of a page that already scrolls
-
-    var body: some View {
-        if let shelf = shelf, !shelf.stories.isEmpty, inline {
-            VStack(alignment: .leading, spacing: 6) {
-                if shelf.failed { note("Couldn't update the headlines. These are the last ones found.") }
-                ForEach(shelf.stories.prefix(12)) { story in StoryRow(story: story, now: Date()) }
-                note("Headlines from Yahoo Finance. Click one to read it in your browser.")
-            }
-        } else if let shelf = shelf, !shelf.stories.isEmpty {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 6) {
-                    if shelf.failed { note("Couldn't update the headlines. These are the last ones found.") }
-                    ForEach(shelf.stories) { story in StoryRow(story: story, now: Date()) }
-                    note("Headlines from Yahoo Finance. Click one to read it in your browser.")
-                }
-            }
-        } else {
-            VStack(spacing: 8) {
-                Spacer()
-                if loading { ProgressView() }
-                Text(loading ? "Getting the headlines…" : (shelf?.failed == true ? "Couldn't get the headlines. Your prices aren't affected." : empty))
-                    .font(.system(size: 13)).foregroundColor(.soft).multilineTextAlignment(.center)
-                Spacer()
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
-
-    private func note(_ text: String) -> some View {
-        Text(text).font(.system(size: 11)).foregroundColor(.soft).padding(.vertical, 4)
-    }
-}
-
-struct NewsView: View {
-    @ObservedObject var list: Watchlist
-    @ObservedObject var news: News
-
-    private var symbols: [String] { list.slots.map { $0.symbol }.filter { !$0.isEmpty } }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 12) {
-                Picker("News", selection: $news.topic) {
-                    ForEach(News.Topic.allCases, id: \.self) { topic in Text(topic.rawValue).tag(topic) }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 280)
-                Spacer(minLength: 0)
-                Button("Refresh") { Task { await news.load(news.topic, symbols: symbols, fresh: true) } }
-                    .disabled(news.loading.contains(news.topic.rawValue))
-            }
-            Stories(shelf: news.shelves[news.topic.rawValue], loading: news.loading.contains(news.topic.rawValue),
-                    empty: news.topic == .mine && symbols.isEmpty ? "Add some shares first, and their news will show here." : "No headlines right now.")
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        // Loads when the page opens or the topic changes, then every ten minutes while it's on show.
-        .task(id: news.topic) {
-            while !Task.isCancelled {
-                await news.load(news.topic, symbols: symbols)
-                try? await Task.sleep(nanoseconds: 601_000_000_000)
-            }
-        }
     }
 }
 
@@ -432,14 +280,12 @@ final class Detail: ObservableObject {
 
 struct DetailView: View {
     @ObservedObject var list: Watchlist
-    @ObservedObject var news: News
     let slot: Slot
     let close: () -> Void
     @StateObject private var detail: Detail
 
-    init(list: Watchlist, news: News, slot: Slot, close: @escaping () -> Void) {
+    init(list: Watchlist, slot: Slot, close: @escaping () -> Void) {
         self.list = list
-        self.news = news
         self.slot = slot
         self.close = close
         _detail = StateObject(wrappedValue: Detail(slot))
@@ -459,7 +305,6 @@ struct DetailView: View {
             }
         }
         .task(id: (detail.against ?? "") + detail.range.rawValue) { await detail.loadOther() }
-        .task(id: slot.symbol) { await news.load(share: slot.symbol) }
     }
 
     private func top(_ quote: Quote?) -> some View {
@@ -528,9 +373,6 @@ struct DetailView: View {
                     .background(RoundedRectangle(cornerRadius: 6).fill(Color.ground))
                     .onChange(of: detail.words) { list.note(slot.id, $0) }
             }
-            Text("News").font(.system(size: 13, weight: .semibold))
-            Stories(shelf: news.shelves[slot.symbol], loading: news.loading.contains(slot.symbol),
-                    empty: "No headlines for \(slot.symbol) right now.", inline: true)
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
     }

@@ -119,24 +119,6 @@ check(!Market.us.hasOpenedToday(early, now: moment("2026-12-24 08:45", ny)) && M
 check(Market.us.day(moment("2026-12-30 08:00", melbourne)) == "2026-12-29", "The market's own date")
 check(Market.span(30) == "1m" && Market.span(3600) == "1h 0m" && Market.span(90000) == "1d 1h", "Time spans")
 
-// News
-let feed = """
-<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Yahoo! Finance: NVDA News</title><link>https://finance.yahoo.com</link>
-<item><title>Nvidia and Micron hold the S&amp;P 500's fate</title><link>https://finance.yahoo.com/a?x=1&amp;y=2</link><pubDate>Tue, 29 Dec 2026 01:00:00 +0000</pubDate><description>Body</description></item>
-<item><title><![CDATA[Chips   at a
-crossroads]]></title><link>https://finance.yahoo.com/b</link><pubDate>Tue, 29 Dec 2026 02:30:00 GMT</pubDate></item>
-<item><title>Not a web page</title><link>file:///etc/hosts</link></item>
-<item><title>Not secure</title><link>http://example.com/x</link></item>
-<item><title></title><link>https://finance.yahoo.com/c</link></item></channel></rss>
-"""
-let stories = FeedReader.read(Data(feed.utf8))
-check(stories.count == 2 && stories[0].title == "Nvidia and Micron hold the S&P 500's fate" && stories[0].link.absoluteString == "https://finance.yahoo.com/a?x=1&y=2", "Read headlines, and only secure web links")
-check(stories[1].title == "Chips at a crossroads" && stories[1].date != nil, "Tidy titles and read dates")
-let three = moment("2026-12-29 03:00", "UTC")
-check(stories[0].age(at: three) == "2h ago" && stories[1].age(at: three) == "30m ago" && stories[0].age(at: three + 200000) == "2d ago", "Ages")
-check(Headline.merge([stories, stories], most: 10).map { $0.title } == [stories[1].title, stories[0].title] && Headline.merge([stories], most: 1).count == 1, "Newest first, once each")
-check(FeedReader.read(Data("not a feed".utf8)).isEmpty && FeedReader.read(Data()).isEmpty, "Survive a broken feed")
-
 // Charts and skins
 check(Point.join([1, 2, 3], [5, nil, 7]) == [Point(time: 1, price: 5), Point(time: 3, price: 7)], "Skip gaps in a chart")
 let white = Shade(1, 1, 1)

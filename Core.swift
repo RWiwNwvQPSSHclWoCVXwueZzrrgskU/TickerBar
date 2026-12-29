@@ -1,9 +1,6 @@
-// The rules behind holdings, alerts, market hours and news. No windows in here, so SelfTest can check it all.
+// The rules behind holdings, alerts and market hours. No windows in here, so SelfTest can check it all.
 
 import Foundation
-#if canImport(FoundationXML)
-import FoundationXML
-#endif
 
 // MARK: - A box
 
@@ -318,82 +315,6 @@ struct Sessions {
         if let pre = pre, pre.contains(now) { return .pre }
         if let post = post, post.contains(now) { return .post }
         return .closed
-    }
-}
-
-// MARK: - News
-
-struct Headline: Identifiable, Equatable {
-    let title: String
-    let link: URL
-    let date: Date?
-    var id: String { link.absoluteString }
-
-    /// "5m ago", "3h ago" or "2d ago".
-    func age(at now: Date) -> String {
-        guard let date = date else { return "" }
-        let minutes = Int(now.timeIntervalSince(date) / 60)
-        if minutes < 1 { return "just now" }
-        if minutes < 60 { return "\(minutes)m ago" }
-        return minutes < 1440 ? "\(minutes / 60)h ago" : "\(minutes / 1440)d ago"
-    }
-
-    /// Newest first, with the same story listed once.
-    static func merge(_ lists: [[Headline]], most: Int) -> [Headline] {
-        var seen = Set<String>()
-        let all = lists.flatMap { $0 }.sorted { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }
-        return Array(all.filter { seen.insert($0.id).inserted && seen.insert("title:" + $0.title.lowercased()).inserted }.prefix(most))
-    }
-}
-
-/// Reads the titles, links and dates out of an RSS feed.
-final class FeedReader: NSObject, XMLParserDelegate {
-    private var found: [Headline] = []
-    private var inItem = false
-    private var element = ""
-    private var title = "", link = "", date = ""
-
-    static func read(_ data: Data) -> [Headline] {
-        let reader = FeedReader()
-        let parser = XMLParser(data: data)
-        parser.shouldResolveExternalEntities = false
-        parser.delegate = reader
-        _ = parser.parse()
-        return reader.found
-    }
-
-    private static let dates: [DateFormatter] = ["EEE, dd MMM yyyy HH:mm:ss Z", "EEE, dd MMM yyyy HH:mm:ss zzz", "yyyy-MM-dd'T'HH:mm:ssZ"].map { format in
-        let reader = DateFormatter()
-        reader.locale = Locale(identifier: "en_US_POSIX")
-        reader.dateFormat = format
-        return reader
-    }
-
-    func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName: String?, attributes: [String: String]) {
-        if name == "item" { inItem = true; title = ""; link = ""; date = "" }
-        element = name
-    }
-    func parser(_ parser: XMLParser, foundCharacters text: String) { add(text) }
-    func parser(_ parser: XMLParser, foundCDATA data: Data) { add(String(data: data, encoding: .utf8) ?? "") }
-    private func add(_ text: String) {
-        guard inItem else { return }
-        switch element {
-        case "title": title += text
-        case "link": link += text
-        case "pubDate": date += text
-        default: break
-        }
-    }
-    func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
-        element = ""
-        guard name == "item" else { return }
-        inItem = false
-        let words = title.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-        let when = date.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Only ordinary secure web links are ever opened.
-        guard !words.isEmpty, let url = URL(string: link.trimmingCharacters(in: .whitespacesAndNewlines)),
-              url.scheme == "https", url.host != nil else { return }
-        found.append(Headline(title: words, link: url, date: FeedReader.dates.lazy.compactMap { $0.date(from: when) }.first))
     }
 }
 

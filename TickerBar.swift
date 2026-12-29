@@ -1,4 +1,4 @@
-// Ticker Bar: a menu bar watchlist, 5 boxes across and 6 down, with holdings, alerts and news.
+// Ticker Bar: a menu bar watchlist, 5 boxes across and 6 down, with holdings and alerts.
 // Build it with:  bash build.sh
 // Prices come from Yahoo Finance's unofficial feed, with Nasdaq as a backup for US shares.
 // They can be delayed, so don't use them for trade entries.
@@ -144,18 +144,6 @@ enum Prices {
         let reply = try await load(YahooReply.self, from: "https://query1.finance.yahoo.com/v8/finance/chart/\(home)\(other)=X?interval=1d&range=1d")
         guard let rate = reply.chart.result?.first?.meta.regularMarketPrice, rate.isFinite, rate > 0 else { throw PriceError() }
         return rate
-    }
-
-    /// Yahoo's headlines for one or more codes, separated by commas.
-    static func headlines(_ codes: String, australia: Bool = false) async throws -> [Headline] {
-        let place = australia ? "region=AU&lang=en-AU" : "region=US&lang=en-US"
-        let safe = codes.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: ".-,"))) ?? ""
-        guard let url = URL(string: "https://feeds.finance.yahoo.com/rss/2.0/headline?s=\(safe)&\(place)") else { throw PriceError() }
-        var request = URLRequest(url: url)
-        request.setValue("application/rss+xml, text/xml, */*", forHTTPHeaderField: "Accept")
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200, data.count < 4_000_000 else { throw PriceError() }
-        return FeedReader.read(data)
     }
 
     static func range(_ period: YahooReply.Period?) -> ClosedRange<Double>? {
@@ -793,15 +781,13 @@ struct WatchlistView: View {
     let calculator: Calculator
     @ObservedObject var looks: Looks
     @ObservedObject var pages: Pages
-    let news: News
     @FocusState private var focus: Int?
 
-    init(list: Watchlist, calculator: Calculator, looks: Looks, pages: Pages, news: News) {
+    init(list: Watchlist, calculator: Calculator, looks: Looks, pages: Pages) {
         self.list = list
         self.calculator = calculator
         self.looks = looks
         self.pages = pages
-        self.news = news
     }
 
     var body: some View {
@@ -809,7 +795,7 @@ struct WatchlistView: View {
             header
             if !list.bells.isEmpty { bells }
             if let id = pages.open, list.slots.indices.contains(id), !list.slots[id].symbol.isEmpty {
-                DetailView(list: list, news: news, slot: list.slots[id]) { pages.open = nil }
+                DetailView(list: list, slot: list.slots[id]) { pages.open = nil }
                     .id(list.slots[id].symbol)
             } else {
                 switch pages.page {
@@ -818,8 +804,6 @@ struct WatchlistView: View {
                     CalculatorBar(calculator: calculator)
                 case .holdings:
                     HoldingsView(list: list) { pages.open = $0 }
-                case .news:
-                    NewsView(list: list, news: news)
                 }
             }
             HStack {
@@ -852,7 +836,7 @@ struct WatchlistView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 230)
+            .frame(width: 170)
             Spacer(minLength: 0)
             TimelineView(.periodic(from: Date(timeIntervalSince1970: 0), by: 20)) { moment in
                 HStack(spacing: 16) {
@@ -918,7 +902,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let calculator = Calculator()
     private let looks = Looks()
     private let pages = Pages()
-    private let news = News()
     private var item: NSStatusItem!
     private var window: NSWindow!
     private var loop: Task<Void, Never>?
@@ -983,7 +966,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.isReleasedWhenClosed = false
         window.collectionBehavior = [.moveToActiveSpace]   // opens on the desktop you're using
         window.delegate = self
-        window.contentView = NSHostingView(rootView: WatchlistView(list: list, calculator: calculator, looks: looks, pages: pages, news: news))
+        window.contentView = NSHostingView(rootView: WatchlistView(list: list, calculator: calculator, looks: looks, pages: pages))
         window.center()
         window.setFrameAutosaveName("TickerBar")
     }

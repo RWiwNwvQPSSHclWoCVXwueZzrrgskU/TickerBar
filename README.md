@@ -1,7 +1,7 @@
-## Ticker Bar 1.5.1
+## Ticker Bar 1.5.2
 
 A share watchlist that lives in the Mac menu bar: 30 boxes (5 across, 6 down), up to 3 starred
-prices shown right in the menu bar, what you own, price alerts, market news and a percentage-change calculator.
+prices shown right in the menu bar, what you own, price alerts and a percentage-change calculator.
 
 ### Features
 
@@ -23,7 +23,6 @@ prices shown right in the menu bar, what you own, price alerts, market news and 
   Ticker Bar has to be open, so you can have it open when your Mac starts.
 - **Today's total** in the menu bar, if you want it. The eye button hides your amounts.
 - **Notes** on each share, and **drag** the ☰ on a box to move it.
-- **News**: headlines for the US market, the ASX, your own shares, or one company.
 - **Six skins**: Plum, Black, Mizzle, Sunset, Neon and Ocean.
 - Updates every 15 seconds while a market is trading, every 5 minutes when it's closed.
 - **% change calculator**: type From and To, or From and Change %, and the other fills in.
@@ -39,13 +38,12 @@ prices shown right in the menu bar, what you own, price alerts, market news and 
 
 Prices come from Yahoo Finance's unofficial feed, with Nasdaq as a backup for US shares. They can
 be delayed or stop working if those services change, so don't rely on them for trade entries or alerts.
-Headlines come from Yahoo Finance's RSS feeds and open on the web in your browser.
 Ticker Bar is not affiliated with Yahoo or Nasdaq, and nothing it shows is financial advice.
 
 ### Privacy
 
 Your watchlist, holdings and alerts are kept only on your Mac. Ticker Bar sends Yahoo and Nasdaq the codes
-it needs prices, charts, exchange rates or news for, and never how many you own, what you paid or your notes.
+it needs prices, charts or exchange rates for, and never how many you own, what you paid or your notes.
 
 ## Install
 
