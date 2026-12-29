@@ -1,9 +1,10 @@
-// Ticker Bar: a menu bar watchlist, 5 boxes across and 6 down.
+// Ticker Bar: a menu bar watchlist, 5 boxes across and 6 down, with holdings, alerts and news.
 // Build it with:  bash build.sh
 // Prices come from Yahoo Finance's unofficial feed, with Nasdaq as a backup for US shares.
 // They can be delayed, so don't use them for trade entries.
 
 import AppKit
+import ServiceManagement
 import SwiftUI
 
 // MARK: - Settings you may want to change
@@ -16,28 +17,6 @@ let closedRefresh: Double = 300      // seconds between updates for a closed mar
 
 // MARK: - Data
 
-struct Slot: Codable, Identifiable {
-    var id: Int
-    var symbol: String = ""
-    var name: String = ""
-    var pinned: Bool = false
-}
-
-struct Sessions {
-    var pre: ClosedRange<Double>?
-    var regular: ClosedRange<Double>
-    var post: ClosedRange<Double>?
-
-    enum Phase { case pre, open, post, closed }
-
-    func phase(at now: Double) -> Phase {
-        if regular.contains(now) { return .open }
-        if let pre = pre, pre.contains(now) { return .pre }
-        if let post = post, post.contains(now) { return .post }
-        return .closed
-    }
-}
-
 struct Quote {
     var price: Double
     var previous: Double
@@ -46,6 +25,9 @@ struct Quote {
     var sessions: Sessions?
     var source: String
     var fetched: Date
+    var currency: String = "USD"
+    var yearLow: Double?
+    var yearHigh: Double?
     var stale: Bool = false
 
     var change: Double { price - previous }
@@ -70,6 +52,9 @@ struct YahooReply: Decodable {
         let previousClose: Double?
         let shortName: String?
         let longName: String?
+        let currency: String?
+        let fiftyTwoWeekLow: Double?
+        let fiftyTwoWeekHigh: Double?
         let currentTradingPeriod: Periods?
     }
     struct Periods: Decodable { let pre: Period?; let regular: Period?; let post: Period? }
@@ -136,7 +121,41 @@ enum Prices {
         }
         return Quote(price: price, previous: previous,
                      name: entry.meta.shortName ?? entry.meta.longName ?? "",
-                     line: line, sessions: sessions, source: "Yahoo Finance", fetched: Date())
+                     line: line, sessions: sessions, source: "Yahoo Finance", fetched: Date(),
+                     currency: entry.meta.currency ?? (symbol.hasSuffix(".AX") ? "AUD" : "USD"),
+                     yearLow: entry.meta.fiftyTwoWeekLow, yearHigh: entry.meta.fiftyTwoWeekHigh)
+    }
+
+    static func history(_ symbol: String, _ range: ChartRange) async throws -> [Point] {
+        let reply = try await load(YahooReply.self, from: "https://query1.finance.yahoo.com/v8/finance/chart/\(inPath(symbol))?\(range.query)")
+        guard let entry = reply.chart.result?.first else { throw PriceError() }
+        let points = Point.join(entry.timestamp ?? [], entry.indicators?.quote?.first?.close ?? [])
+        if points.count < 2 { throw PriceError() }
+        return points
+    }
+
+    /// Index codes such as ^GSPC have a character that web addresses don't allow.
+    static func inPath(_ symbol: String) -> String {
+        symbol.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: ".-="))) ?? symbol
+    }
+
+    /// How much of one currency a unit of another buys.
+    static func rate(from home: String, to other: String) async throws -> Double {
+        let reply = try await load(YahooReply.self, from: "https://query1.finance.yahoo.com/v8/finance/chart/\(home)\(other)=X?interval=1d&range=1d")
+        guard let rate = reply.chart.result?.first?.meta.regularMarketPrice, rate.isFinite, rate > 0 else { throw PriceError() }
+        return rate
+    }
+
+    /// Yahoo's headlines for one or more codes, separated by commas.
+    static func headlines(_ codes: String, australia: Bool = false) async throws -> [Headline] {
+        let place = australia ? "region=AU&lang=en-AU" : "region=US&lang=en-US"
+        let safe = codes.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: ".-,"))) ?? ""
+        guard let url = URL(string: "https://feeds.finance.yahoo.com/rss/2.0/headline?s=\(safe)&\(place)") else { throw PriceError() }
+        var request = URLRequest(url: url)
+        request.setValue("application/rss+xml, text/xml, */*", forHTTPHeaderField: "Accept")
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200, data.count < 4_000_000 else { throw PriceError() }
+        return FeedReader.read(data)
     }
 
     static func range(_ period: YahooReply.Period?) -> ClosedRange<Double>? {
@@ -168,6 +187,16 @@ final class Watchlist: ObservableObject {
     @Published var checking: Set<Int> = []
     @Published var message = ""
     @Published var updated = ""
+    /// Alerts that have gone off and haven't been dismissed.
+    @Published var bells: [String] = []
+
+    @Published private(set) var rates = Rates(home: UserDefaults.standard.string(forKey: "home") ?? "AUD")
+    @Published private(set) var ratesFailed = false
+    @Published private(set) var moves = MoveWatch()
+    @Published var showTotal = UserDefaults.standard.bool(forKey: "showTotal") {
+        didSet { UserDefaults.standard.set(showTotal, forKey: "showTotal"); onChange() }
+    }
+    private var ratesFetched = Date.distantPast
 
     var onChange: () -> Void = {}
     private var refreshing = false
@@ -183,6 +212,8 @@ final class Watchlist: ObservableObject {
             start[1] = Slot(id: 1, symbol: "AMZN", name: "Amazon", pinned: true)
         }
         slots = start
+        if let data = UserDefaults.standard.data(forKey: "moves"),
+           let saved = try? JSONDecoder().decode(MoveWatch.self, from: data) { moves = saved }
     }
 
     private func save() {
@@ -190,21 +221,10 @@ final class Watchlist: ObservableObject {
         onChange()
     }
 
-    /// Accepts NVDA, BHP.AX, ASX:BHP, NASDAQ:NVDA or NYSE:IBM.
-    static func clean(_ text: String) -> String? {
-        var symbol = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        if symbol.hasPrefix("ASX:") { symbol = String(symbol.dropFirst(4)) + ".AX" }
-        for prefix in ["NASDAQ:", "NYSE:"] where symbol.hasPrefix(prefix) {
-            symbol = String(symbol.dropFirst(prefix.count))
-        }
-        let pattern = "^[A-Z0-9]{1,6}([.-][A-Z0-9]{1,3})?$"
-        return symbol.range(of: pattern, options: .regularExpression) == nil ? nil : symbol
-    }
-
     /// Puts a ticker in an empty box. Returns true if a price was found.
     func fill(_ id: Int, with text: String) async -> Bool {
         guard !text.trimmingCharacters(in: .whitespaces).isEmpty, !checking.contains(id) else { return false }
-        guard let symbol = Watchlist.clean(text) else {
+        guard let symbol = Slot.clean(text) else {
             message = "\(text) doesn't look like a ticker. Try NVDA, or BHP.AX for the ASX."
             return false
         }
@@ -226,6 +246,159 @@ final class Watchlist: ObservableObject {
             message = "Couldn't get a price for \(symbol). Check the code and your connection. ASX codes end in .AX."
             return false
         }
+    }
+
+    func dismissBells() {
+        bells = []
+        onChange()
+    }
+
+    func own(_ id: Int, _ purchases: [Holding]) {
+        slots[id].own(purchases)
+        save()
+        Task { await refreshRates() }
+    }
+
+    func note(_ id: Int, _ text: String) {
+        slots[id].note = text.isEmpty ? nil : String(text.prefix(2000))
+        save()
+    }
+
+    func swap(_ from: Int, _ to: Int) {
+        slots = Slot.swap(slots, from, to)
+        save()
+    }
+
+    func setHome(_ currency: String) {
+        guard currency != rates.home else { return }
+        rates = Rates(home: currency)
+        UserDefaults.standard.set(currency, forKey: "home")
+        ratesFetched = .distantPast
+        onChange()
+        Task { await refreshRates() }
+    }
+
+    func setMove(_ percent: Double) {
+        moves.percent = percent
+        saveMoves()
+        if percent > 0 { Notifier.shared.ask() }
+    }
+    private func saveMoves() {
+        if let data = try? JSONEncoder().encode(moves) { UserDefaults.standard.set(data, forKey: "moves") }
+    }
+
+    /// Exchange rates for what's owned, at most every ten minutes.
+    private func refreshRates() async {
+        let needed = Set(slots.filter { $0.holding != nil }.compactMap { quotes[$0.symbol] }.map { Rates.parent($0.currency) })
+            .subtracting([rates.home])
+        let missing = needed.contains { rates.table[$0] == nil }
+        guard !needed.isEmpty, missing || Date().timeIntervalSince(ratesFetched) > 600 else { return }
+        let home = rates.home
+        var failed = false
+        for currency in needed.sorted() {
+            if let rate = try? await Prices.rate(from: home, to: currency) {
+                guard rates.home == home else { return }
+                rates.table[currency] = rate
+            } else { failed = true }
+        }
+        ratesFailed = failed
+        if !failed { ratesFetched = Date() }
+        onChange()
+    }
+
+    private func checkMove(_ index: Int, _ quote: Quote) {
+        let slot = slots[index], now = Date()
+        let market: Market = slot.symbol.hasSuffix(".AX") ? .asx : .us
+        guard slot.holding != nil, market.hasOpenedToday(quote.sessions, now: now),
+              moves.due(slot.symbol, change: quote.percent, day: market.day(now)) else { return }
+        saveMoves()
+        let text = "\(slot.symbol) is \(quote.percent > 0 ? "up" : "down") \(String(format: "%.1f", abs(quote.percent)))% today"
+        ring("\(text), at \(Calculator.plain(quote.price)).")
+        Notifier.shared.send(title: text, body: "Now \(Calculator.plain(quote.price)).")
+    }
+
+    private func ring(_ text: String) {
+        bells.append(text)
+        if bells.count > 6 { bells.removeFirst(bells.count - 6) }
+    }
+
+    // MARK: Opening with the Mac
+
+    // Asking macOS is slow, so it's asked when the window opens or the setting changes, not on every redraw.
+    @Published private(set) var opensAtLogin = false
+
+    func checkLogin() {
+        let on = SMAppService.mainApp.status == .enabled
+        if on != opensAtLogin { opensAtLogin = on }
+    }
+
+    func toggleLogin() {
+        checkLogin()
+        defer { checkLogin() }
+        do {
+            if opensAtLogin { try SMAppService.mainApp.unregister(); message = ""; return }
+            guard Bundle.main.bundlePath.contains("/Applications/") else {
+                message = "Move Ticker Bar to your Applications folder first, then turn this on."
+                return
+            }
+            try SMAppService.mainApp.register()
+            message = ""
+        } catch {
+            message = "macOS wouldn't change that. Look in System Settings, General, Login Items."
+        }
+        if SMAppService.mainApp.status == .requiresApproval {
+            message = "Turn on Ticker Bar in the Login Items window that just opened."
+            SMAppService.openSystemSettingsLoginItems()
+        }
+    }
+
+    /// Returns a line to show when the alert can't be set.
+    func addAlert(_ id: Int, level: Double) -> String? {
+        guard let quote = quotes[slots[id].symbol], !quote.stale else { return "Wait for a fresh price, then try again." }
+        guard let alert = PriceAlert.make(level: level, price: quote.price) else { return "It's at that price now." }
+        var alerts = slots[id].alerts ?? []
+        if alerts.contains(alert) { return "You already have that alert." }
+        if alerts.count >= 5 { return "Five alerts is the most for one share." }
+        alerts.append(alert)
+        slots[id].alerts = alerts.sorted { $0.level > $1.level }
+        save()
+        Notifier.shared.ask()
+        return nil
+    }
+
+    func removeAlert(_ id: Int, _ alert: PriceAlert) {
+        slots[id].alerts?.removeAll { $0 == alert }
+        save()
+    }
+
+    private func checkAlerts(_ index: Int, price: Double) {
+        guard let alerts = slots[index].alerts, !alerts.isEmpty else { return }
+        let result = PriceAlert.split(alerts, price: price)
+        guard !result.reached.isEmpty else { return }
+        // Each alert goes off once.
+        slots[index].alerts = result.waiting
+        let symbol = slots[index].symbol
+        for alert in result.reached {
+            let side = alert.above ? "rose to" : "fell to"
+            let time = Date().formatted(date: .omitted, time: .shortened)
+            ring("\(symbol) \(side) \(Calculator.plain(price)) at \(time). Your alert was \(Calculator.plain(alert.level)).")
+            Notifier.shared.send(title: "\(symbol) \(side) \(Calculator.plain(price))", body: "Your alert was set at \(Calculator.plain(alert.level)).")
+        }
+        save()
+    }
+
+    /// Emptying a box also forgets its holding and alerts, so check first.
+    func askToClear(_ id: Int) {
+        let slot = slots[id]
+        if slot.holding != nil || !(slot.alerts ?? []).isEmpty || slot.note != nil {
+            let alert = NSAlert()
+            alert.messageText = "Empty the \(slot.symbol) box?"
+            alert.informativeText = "This also forgets what you own, your alerts and your note for it."
+            alert.addButton(withTitle: "Empty")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        clear(id)
     }
 
     func clear(_ id: Int) {
@@ -255,6 +428,10 @@ final class Watchlist: ObservableObject {
             if symbol.isEmpty { return false }
             guard !everything, let quote = quotes[symbol], !quote.stale, let sessions = quote.sessions else { return true }
             if sessions.phase(at: now.timeIntervalSince1970) != .closed { return true }
+            // Yesterday's hours don't show that the market has opened today.
+            let market: Market = symbol.hasSuffix(".AX") ? .asx : .us
+            if let today = market.hours(on: now), today.contains(now.timeIntervalSince1970),
+               sessions.regular.upperBound < today.lowerBound { return true }
             return now.timeIntervalSince(quote.fetched) > closedRefresh
         }
         var failed: [String] = []
@@ -269,13 +446,19 @@ final class Watchlist: ObservableObject {
                 for await result in group { found.append(result) }
                 return found
             }
+            // One redraw for the batch, instead of one for every share.
+            var latest = quotes
+            for (symbol, quote) in results {
+                if let quote = quote { latest[symbol] = quote } else { latest[symbol]?.stale = true }
+            }
+            quotes = latest
             for (symbol, quote) in results {
                 guard let index = slots.firstIndex(where: { $0.symbol == symbol }) else { continue }
                 if let quote = quote {
-                    quotes[symbol] = quote
                     if slots[index].name.isEmpty { slots[index].name = quote.name }
+                    checkAlerts(index, price: quote.price)
+                    checkMove(index, quote)
                 } else {
-                    quotes[symbol]?.stale = true
                     failed.append(symbol)
                 }
             }
@@ -289,29 +472,52 @@ final class Watchlist: ObservableObject {
             let sources = Set(quotes.values.map { $0.source }).sorted().joined(separator: ", ")
             updated = "\(sources), \(now.formatted(date: .omitted, time: .standard))"
         }
+        await refreshRates()
         onChange()
     }
 
     var menuBarText: String {
+        var parts = [stars]
+        if showTotal && !Looks.hidden, let total = homeTotal {
+            let mark = Money.mark(rates.home)
+            parts.append((total.today < 0 ? "▼ " : "▲ ") + mark + abs(total.today).formatted(.number.precision(.fractionLength(0))))
+        }
+        return parts.filter { !$0.isEmpty }.joined(separator: "  ")
+    }
+    private var stars: String {
         slots.filter { $0.pinned }.compactMap { (slot: Slot) -> String? in
             guard let quote = quotes[slot.symbol] else { return nil }
             return "\(slot.symbol) \(String(format: "%.2f", quote.price))"
         }.joined(separator: "  ")
     }
 
-    func marketText(asx: Bool) -> String? {
-        let symbols = slots.map { $0.symbol }.filter { !$0.isEmpty && $0.hasSuffix(".AX") == asx }
-        guard let sessions = symbols.compactMap({ quotes[$0]?.sessions }).first else { return nil }
-        let now = Date().timeIntervalSince1970
-        let label = asx ? "ASX" : "US"
-        let opens = Date(timeIntervalSince1970: sessions.regular.lowerBound).formatted(date: .omitted, time: .shortened)
-        let closes = Date(timeIntervalSince1970: sessions.regular.upperBound).formatted(date: .omitted, time: .shortened)
-        switch sessions.phase(at: now) {
-        case .open: return "\(label) open, closes \(closes)"
-        case .pre: return "\(label) pre-market, opens \(opens)"
-        case .post: return "\(label) after hours"
-        case .closed: return now < sessions.regular.lowerBound ? "\(label) closed, opens \(opens)" : "\(label) closed"
+    func marketText(_ market: Market, at now: Date) -> String {
+        let asx = market == .asx
+        let sessions = slots.map { $0.symbol }.filter { !$0.isEmpty && $0.hasSuffix(".AX") == asx }
+            .compactMap { quotes[$0]?.sessions }.first
+        return market.status(sessions, now: now) { date in
+            let time = date.formatted(date: .omitted, time: .shortened)
+            // Name the day when it isn't today.
+            return Calendar.current.isDate(date, inSameDayAs: now) ? time
+                : date.formatted(.dateTime.weekday(.abbreviated)) + " " + time
         }
+    }
+
+    /// Everything in the home currency. nil until every price and exchange rate is in.
+    var homeTotal: Total? {
+        let held = slots.filter { $0.holding != nil }
+        guard !held.isEmpty, held.allSatisfy({ quotes[$0.symbol] != nil }) else { return nil }
+        return rates.add(totals)
+    }
+
+    /// Holdings added up separately for each currency.
+    var totals: [(currency: String, total: Total)] {
+        var found: [String: Total] = [:]
+        for slot in slots {
+            guard let holding = slot.holding, let quote = quotes[slot.symbol] else { continue }
+            found[quote.currency, default: Total()].add(holding, price: quote.price, change: quote.change)
+        }
+        return found.sorted { $0.key < $1.key }.map { (currency: $0.key, total: $0.value) }
     }
 }
 
@@ -387,12 +593,14 @@ final class Calculator: ObservableObject {
 // MARK: - The window
 
 extension Color {
-    static let ground = Color(red: 0.10, green: 0.06, blue: 0.12)
-    static let box = Color(red: 0.16, green: 0.10, blue: 0.19)
-    static let edge = Color(red: 0.31, green: 0.23, blue: 0.36)
-    static let soft = Color(red: 0.73, green: 0.65, blue: 0.80)
-    static let rise = Color(red: 0.50, green: 0.88, blue: 0.69)
-    static let fall = Color(red: 1.00, green: 0.56, blue: 0.64)
+    init(_ shade: Shade) { self.init(red: shade.red, green: shade.green, blue: shade.blue) }
+    static var ground: Color { Color(Looks.current.ground) }
+    static var box: Color { Color(Looks.current.box) }
+    static var edge: Color { Color(Looks.current.edge) }
+    static var soft: Color { Color(Looks.current.soft) }
+    static var accent: Color { Color(Looks.current.accent) }
+    static let rise = Color(Skin.rise)
+    static let fall = Color(Skin.fall)
 }
 
 struct Sparkline: View {
@@ -470,19 +678,29 @@ struct FilledBox: View {
     @ObservedObject var list: Watchlist
     let calculator: Calculator
     let slot: Slot
+    let open: () -> Void
 
     var body: some View {
         let quote = list.quotes[slot.symbol]
         VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 8) {
                 Text(slot.symbol).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                if !(slot.alerts ?? []).isEmpty {
+                    Image(systemName: "bell.fill").font(.system(size: 10)).foregroundColor(.accent).help("Has a price alert")
+                }
                 Spacer(minLength: 0)
+                // Only this handle drags. Making the whole box draggable slowed down every click on it.
+                Image(systemName: "line.3.horizontal").font(.system(size: 11)).foregroundColor(.soft)
+                    .frame(width: 16, height: 16)
+                    .contentShape(Rectangle())
+                    .draggable("ticker-box:\(slot.id)") { Text(slot.symbol).font(.system(size: 14, weight: .semibold)).padding(8) }
+                    .help("Drag to move this box")
                 Button { list.togglePin(slot.id) } label: {
                     Image(systemName: slot.pinned ? "star.fill" : "star")
-                        .foregroundColor(slot.pinned ? .fall : .soft)
+                        .foregroundColor(slot.pinned ? .accent : .soft)
                 }
                 .help("Show \(slot.symbol) in the menu bar")
-                Button { list.clear(slot.id) } label: {
+                Button { list.askToClear(slot.id) } label: {
                     Image(systemName: "xmark").foregroundColor(.soft)
                 }
                 .help("Empty this box")
@@ -511,15 +729,22 @@ struct FilledBox: View {
         .padding(9)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(RoundedRectangle(cornerRadius: 9).fill(Color.box))
+        // Anywhere on the box opens it, apart from the price and the buttons.
+        .contentShape(Rectangle())
+        .onTapGesture { open() }
         .opacity(quote?.stale == true ? 0.55 : 1)
     }
+}
+
+final class Entry: ObservableObject {
+    @Published var text = ""
 }
 
 struct EmptyBox: View {
     @ObservedObject var list: Watchlist
     let id: Int
     var focus: FocusState<Int?>.Binding
-    @State private var text: String = ""
+    @StateObject private var entry = Entry()
 
     init(list: Watchlist, id: Int, focus: FocusState<Int?>.Binding) {
         self.list = list
@@ -529,7 +754,7 @@ struct EmptyBox: View {
 
     var body: some View {
         VStack(spacing: 4) {
-            TextField("Ticker", text: $text)
+            TextField("Ticker", text: $entry.text)
                 .textFieldStyle(.plain)
                 .multilineTextAlignment(.center)
                 .font(.system(size: 15, weight: .medium))
@@ -551,10 +776,10 @@ struct EmptyBox: View {
     }
 
     private func submit() {
-        let entry = text
+        let typed = entry.text
         Task { @MainActor in
-            if await list.fill(id, with: entry) {
-                text = ""
+            if await list.fill(id, with: typed) {
+                entry.text = ""
                 focus.wrappedValue = list.slots.first(where: { $0.symbol.isEmpty })?.id
             } else {
                 focus.wrappedValue = id
@@ -566,45 +791,122 @@ struct EmptyBox: View {
 struct WatchlistView: View {
     @ObservedObject var list: Watchlist
     let calculator: Calculator
+    @ObservedObject var looks: Looks
+    @ObservedObject var pages: Pages
+    let news: News
     @FocusState private var focus: Int?
 
-    init(list: Watchlist, calculator: Calculator) {
+    init(list: Watchlist, calculator: Calculator, looks: Looks, pages: Pages, news: News) {
         self.list = list
         self.calculator = calculator
+        self.looks = looks
+        self.pages = pages
+        self.news = news
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 18) {
-                Text(list.marketText(asx: false) ?? "US market").fontWeight(.semibold)
-                if let asx = list.marketText(asx: true) { Text(asx).fontWeight(.semibold) }
+            header
+            if !list.bells.isEmpty { bells }
+            if let id = pages.open, list.slots.indices.contains(id), !list.slots[id].symbol.isEmpty {
+                DetailView(list: list, news: news, slot: list.slots[id]) { pages.open = nil }
+                    .id(list.slots[id].symbol)
+            } else {
+                switch pages.page {
+                case .shares:
+                    boxes
+                    CalculatorBar(calculator: calculator)
+                case .holdings:
+                    HoldingsView(list: list) { pages.open = $0 }
+                case .news:
+                    NewsView(list: list, news: news)
+                }
+            }
+            HStack {
+                Text(list.message.isEmpty ? hint : list.message)
+                    .foregroundColor(list.message.isEmpty ? .soft : .fall)
                 Spacer()
                 Text(list.updated).foregroundColor(.soft)
             }
             .font(.system(size: 12))
-            ForEach(0..<rows, id: \.self) { row in
-                HStack(spacing: 8) {
-                    ForEach(0..<columns, id: \.self) { column in
-                        let slot = list.slots[row * columns + column]
-                        if slot.symbol.isEmpty {
-                            EmptyBox(list: list, id: slot.id, focus: $focus)
-                        } else {
-                            FilledBox(list: list, calculator: calculator, slot: slot)
-                        }
-                    }
-                }
-            }
-            CalculatorBar(calculator: calculator)
-            Text(list.message.isEmpty ? "Type a ticker in an empty box and press Return. ASX codes end in .AX." : list.message)
-                .font(.system(size: 12))
-                .foregroundColor(list.message.isEmpty ? .soft : .fall)
-                .lineLimit(1)
+            .lineLimit(1)
         }
         .padding(12)
-        .frame(minWidth: 720, minHeight: 650)
+        .frame(minWidth: 780, minHeight: 650)
         .foregroundColor(.white)
         .background(Color.ground)
         .preferredColorScheme(.dark)
+        // Every colour is read again when the skin changes.
+        .id("\(looks.skin.rawValue) \(looks.hidingAmounts)")
+    }
+
+    private var hint: String {
+        pages.page == .shares && pages.open == nil
+            ? "Type a ticker in an empty box and press Return. ASX codes end in .AX. Click a box for more, or drag its ☰ to move it." : ""
+    }
+
+    private var header: some View {
+        HStack(spacing: 14) {
+            Picker("Page", selection: Binding(get: { pages.page }, set: { pages.show($0) })) {
+                ForEach(Pages.Page.allCases, id: \.self) { page in Text(page.rawValue).tag(page) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 230)
+            Spacer(minLength: 0)
+            TimelineView(.periodic(from: Date(timeIntervalSince1970: 0), by: 20)) { moment in
+                HStack(spacing: 16) {
+                    ForEach(Market.allCases, id: \.self) { market in
+                        Text(list.marketText(market, at: moment.date)).fontWeight(.semibold).lineLimit(1)
+                    }
+                }
+                .font(.system(size: 12))
+            }
+            Button {
+                looks.hide(!looks.hidingAmounts)
+                list.onChange()
+            } label: { Image(systemName: looks.hidingAmounts ? "eye.slash" : "eye") }
+            .buttonStyle(.plain)
+            .help(looks.hidingAmounts ? "Show my amounts" : "Hide my amounts")
+            OptionsMenu(list: list, looks: looks)
+        }
+    }
+
+    private var bells: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "bell.fill").foregroundColor(.accent)
+            VStack(alignment: .leading, spacing: 3) {
+                ForEach(Array(list.bells.enumerated()), id: \.offset) { bell in Text(bell.element) }
+            }
+            Spacer(minLength: 0)
+            Button("Dismiss") { list.dismissBells() }.buttonStyle(.plain).foregroundColor(.soft)
+        }
+        .font(.system(size: 13, weight: .medium))
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 9).fill(Color.box))
+    }
+
+    private func drop(_ items: [String], on id: Int) -> Bool {
+        guard let text = items.first, text.hasPrefix("ticker-box:"), let from = Int(text.dropFirst(11)) else { return false }
+        list.swap(from, id)
+        return true
+    }
+
+    private var boxes: some View {
+        ForEach(0..<rows, id: \.self) { row in
+            HStack(spacing: 8) {
+                ForEach(0..<columns, id: \.self) { column in
+                    let slot = list.slots[row * columns + column]
+                    if slot.symbol.isEmpty {
+                        EmptyBox(list: list, id: slot.id, focus: $focus)
+                            .dropDestination(for: String.self) { items, _ in drop(items, on: slot.id) }
+                    } else {
+                        FilledBox(list: list, calculator: calculator, slot: slot) { pages.open = slot.id }
+                            .dropDestination(for: String.self) { items, _ in drop(items, on: slot.id) }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -614,12 +916,18 @@ struct WatchlistView: View {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let list = Watchlist()
     private let calculator = Calculator()
+    private let looks = Looks()
+    private let pages = Pages()
+    private let news = News()
     private var item: NSStatusItem!
     private var window: NSWindow!
     private var loop: Task<Void, Never>?
     private var activity: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Opened by the Mac starting up: stay in the menu bar and leave the screen alone.
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        let atLogin = event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
         buildMenu()
         buildWindow()
 
@@ -636,6 +944,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self = self else { return }
             let text = self.list.menuBarText
             self.item.button?.title = text.isEmpty ? "" : " " + text
+            self.item.button?.image = NSImage(systemSymbolName: self.list.bells.isEmpty ? "chart.line.uptrend.xyaxis" : "bell.badge.fill",
+                                              accessibilityDescription: self.list.bells.isEmpty ? "Ticker Bar" : "Ticker Bar, price alert")
         }
 
         // Keeps macOS from slowing the updates while the window is hidden. The Mac can still sleep.
@@ -650,7 +960,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // A moment for macOS to put the icon in the menu bar, so the window knows where to open.
         Task {
             try? await Task.sleep(nanoseconds: 400_000_000)
-            showWindow()
+            if !atLogin { showWindow() }
         }
     }
 
@@ -673,7 +983,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.isReleasedWhenClosed = false
         window.collectionBehavior = [.moveToActiveSpace]   // opens on the desktop you're using
         window.delegate = self
-        window.contentView = NSHostingView(rootView: WatchlistView(list: list, calculator: calculator))
+        window.contentView = NSHostingView(rootView: WatchlistView(list: list, calculator: calculator, looks: looks, pages: pages, news: news))
         window.center()
         window.setFrameAutosaveName("TickerBar")
     }
@@ -704,6 +1014,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             menu.addItem(withTitle: "Show prices", action: #selector(showWindow), keyEquivalent: "").target = self
             menu.addItem(withTitle: "Refresh now", action: #selector(refreshNow), keyEquivalent: "").target = self
             menu.addItem(.separator())
+            let total = menu.addItem(withTitle: "Show today's total here", action: #selector(toggleTotal), keyEquivalent: "")
+            total.target = self
+            total.state = list.showTotal ? .on : .off
+            let hide = menu.addItem(withTitle: "Hide my amounts", action: #selector(toggleHidden), keyEquivalent: "")
+            hide.target = self
+            hide.state = looks.hidingAmounts ? .on : .off
+            menu.addItem(.separator())
             menu.addItem(withTitle: "Quit Ticker Bar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
             item.menu = menu
             item.button?.performClick(nil)
@@ -718,6 +1035,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func showWindow() {
         if window.isMiniaturized { window.deminiaturize(nil) }
+        list.checkLogin()
         placeUnderIcon()
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
@@ -736,6 +1054,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         frame.origin.x = max(area.minX, min(left, area.maxX - frame.width))
         frame.origin.y = area.maxY - frame.height - 4
         window.setFrame(frame, display: true)
+    }
+
+    @objc private func toggleTotal() { list.showTotal.toggle() }
+
+    @objc private func toggleHidden() {
+        looks.hide(!looks.hidingAmounts)
+        list.onChange()
     }
 
     @objc private func refreshNow() {

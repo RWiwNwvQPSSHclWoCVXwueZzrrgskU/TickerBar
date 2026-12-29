@@ -1,5 +1,5 @@
 #!/bin/bash
-# Compiles TickerBar.swift into "Ticker Bar.app" in this folder.
+# Tests the rules, then compiles the app into "Ticker Bar.app" in this folder.
 set -e
 cd "$(dirname "$0")"
 
@@ -28,9 +28,14 @@ make_icon() {   # make_icon <Resources folder>  -> prints "yes" if an icon was a
 APP="Ticker Bar.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 echo "Compiling..."
-xcrun swiftc -O -swift-version 5 -parse-as-library \
-  -target "$(uname -m)-apple-macos13.0" \
-  TickerBar.swift -o "$APP/Contents/MacOS/TickerBar.new"
+TMP="$(mktemp -d)"
+xcrun swiftc -swift-version 5 Core.swift SelfTest/main.swift -o "$TMP/selftest"
+"$TMP/selftest"
+for arch in arm64 x86_64; do
+  xcrun swiftc -O -swift-version 5 -parse-as-library -target "$arch-apple-macos13.0" \
+    Core.swift TickerBar.swift Pages.swift -o "$TMP/$arch"
+done
+xcrun lipo -create "$TMP/arm64" "$TMP/x86_64" -o "$APP/Contents/MacOS/TickerBar.new"
 mv -f "$APP/Contents/MacOS/TickerBar.new" "$APP/Contents/MacOS/TickerBar"
 
 ICON_KEY=""
@@ -47,13 +52,17 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key><string>local.tickerbar</string>
   <key>CFBundleExecutable</key><string>TickerBar</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.3</string>
-  <key>CFBundleVersion</key><string>4</string>
+  <key>CFBundleShortVersionString</key><string>1.5.1</string>
+  <key>CFBundleVersion</key><string>7</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
   $ICON_KEY
 </dict></plist>
 PLIST
 
+xattr -cr "$APP"
+codesign --force --sign - "$APP"
+codesign --verify --strict "$APP"
+rm -rf "$TMP"
 touch "$APP"      # so Finder and the Dock show the new icon
 echo "Done. Open it with:  open \"$APP\""
